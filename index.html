@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Imprimir etiqueta</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.4; }
+  body { margin: 0 auto; padding: 1.5rem 1rem; max-inline-size: 40rem; }
+  h1 { font-size: 1.5rem; margin-block: 0 1.5rem; }
+  .field { display: flex; flex-direction: column; gap: 0.25rem; margin-block-end: 1.5rem; }
+  fieldset { margin: 0 0 1.5rem; padding: 0.5rem 0.75rem; }
+  fieldset label { display: block; padding-block: 0.75rem; }
+  input[type="text"], textarea, button { font: inherit; font-size: max(1rem, 1em); padding: 0.75rem; min-block-size: 48px; box-sizing: border-box; }
+  textarea { min-block-size: 10rem; font-family: ui-monospace, monospace; }
+  .hint { font-size: 0.875rem; opacity: 0.8; }
+  button { inline-size: 100%; font-weight: 600; cursor: pointer; }
+  #status { margin-block-start: 1rem; min-block-size: 1.4em; }
+  #back { display: block; padding-block: 0.75rem; font-size: 1.125rem; font-weight: 600; }
+  #back[hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Imprimir etiqueta</h1>
+
+<!-- The visible fields carry no name on purpose: a text/plain form sends every named control,
+     and the printer must receive only the ZPL (hidden field below). -->
+<form id="f" method="post" enctype="text/plain">
+  <div class="field">
+    <label for="host">Dirección IP de la impresora</label>
+    <input id="host" type="text" inputmode="decimal" required aria-describedby="host-help"
+           autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+    <span id="host-help" class="hint">Solo direcciones de la red interna, por ejemplo 10.0.0.20.</span>
+  </div>
+  <div class="field">
+    <label for="zpl">Código ZPL</label>
+    <textarea id="zpl" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">^XA^FO50,50^A0N,50,50^FDPrueba^FS^XZ</textarea>
+  </div>
+  <fieldset>
+    <legend>Forma de envío</legend>
+    <label><input type="radio" id="mode-raw" checked> Puerto 9100, sin aviso</label>
+    <label><input type="radio" id="mode-form"> Formulario web, puerto 80</label>
+  </fieldset>
+  <input id="payload" type="hidden">
+  <button id="go" type="submit">Imprimir etiqueta</button>
+</form>
+<p id="status" role="status"></p>
+<p><a id="back" hidden>Volver a la app</a></p>
+
+<script>
+  const form = document.getElementById('f');
+  const host = document.getElementById('host');
+  const zpl = document.getElementById('zpl');
+  const payload = document.getElementById('payload');
+  const go = document.getElementById('go');
+  const status = document.getElementById('status');
+  const modeRaw = document.getElementById('mode-raw');
+  const modeForm = document.getElementById('mode-form');
+  // The radios have no name (they must not be submitted), so they are paired by hand.
+  modeRaw.addEventListener('change', () => { modeForm.checked = !modeRaw.checked; });
+  modeForm.addEventListener('change', () => { modeRaw.checked = !modeForm.checked; });
+
+  // Trust boundary: the host comes from the link. Only private IPv4 addresses are accepted,
+  // so a crafted link cannot make this page send label data to an outside server.
+  const PRIVATE_IP = /^(10(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}|192\.168(\.(25[0-5]|2[0-4]\d|1?\d?\d)){2}|172\.(1[6-9]|2\d|3[01])(\.(25[0-5]|2[0-4]\d|1?\d?\d)){2})$/;
+
+  // Characters a browser sends untouched in an http query: printable ASCII minus space " # ' < >.
+  const URL_SAFE = /^[\x21\x24-\x26\x28-\x3B\x3D\x3F-\x7E]*$/;
+
+  // Makes a ZPL job safe to travel in a URL: drops line breaks and rewrites the data of each
+  // field as ^FH hex (_20 for a space, _C3_B1 for ñ in UTF-8). A job that already uses ^FH is
+  // left alone: its author has escaped it.
+  function urlSafeZpl(code) {
+    const flat = code.replace(/[\r\n]+/g, '');
+    if (flat.includes('^FH')) return flat;
+    return flat.replace(/\^(FD|FV)([^^~]*)/g, (all, cmd, data) => {
+      if (URL_SAFE.test(data) && !data.includes('_')) return all;
+      const hex = Array.from(new TextEncoder().encode(data), (b) => {
+        const ch = String.fromCharCode(b);
+        return b < 0x80 && ch !== '_' && URL_SAFE.test(ch) ? ch : '_' + b.toString(16).toUpperCase().padStart(2, '0');
+      }).join('');
+      return '^FH^' + cmd + hex;
+    });
+  }
+
+  // Link format: index.html#h=<ip>&z=<EncodeUrl(zpl)>[&r=<EncodeUrl(ms-apps link)>][&m=form]. The fragment never reaches the web server.
+  const args = new URLSearchParams(location.hash.slice(1));
+  // Without a link, reuse the last printer this device sent to. Storage can be blocked (private mode).
+  const LAST_HOST = 'phq-print-host';
+  let lastHost = '';
+  try { lastHost = localStorage.getItem(LAST_HOST) || ''; } catch (err) { /* storage blocked */ }
+  host.value = args.get('h') || lastHost;
+  if (args.has('z')) zpl.value = args.get('z');
+  // Trust boundary: the way back comes from the link, so only the Power Apps scheme is accepted.
+  const back = document.getElementById('back');
+  if ((args.get('r') || '').startsWith('ms-apps:')) { back.href = args.get('r'); back.hidden = false; }
+  if (args.get('m') === 'form') { modeForm.checked = true; modeRaw.checked = false; }
+
+  form.addEventListener('submit', (e) => {
+    const ip = host.value.trim();
+    if (!PRIVATE_IP.test(ip)) {
+      e.preventDefault();
+      host.setCustomValidity('Ingrese una dirección IP de la red interna.');
+      host.reportValidity();
+      return;
+    }
+    try { localStorage.setItem(LAST_HOST, ip); } catch (err) { /* storage blocked */ }
+    const code = zpl.value.trim();
+    // Drop the fragment so Back or a reload does not print the label again.
+    try { history.replaceState(null, '', location.pathname); } catch (err) { /* file:// in some browsers */ }
+
+    if (modeRaw.checked) {
+      // Raw port: the printer reads the ZPL out of the request line and never answers.
+      e.preventDefault();
+      const safe = urlSafeZpl(code);
+      if (!URL_SAFE.test(safe)) {
+        status.textContent = 'El ZPL trae caracteres fuera de los campos que este envío no admite.';
+        return;
+      }
+      go.disabled = true;
+      status.textContent = 'Enviando a ' + ip + '.';
+      location.href = 'http://' + ip + ':9100/?' + safe;
+      // Cancel the pending load once the bytes are out: a browser left waiting sends the
+      // request again every time the printer closes the idle connection (duplicate labels).
+      setTimeout(() => {
+        window.stop();
+        go.disabled = false;
+        status.textContent = 'Enviado a ' + ip + '. Vuelva a la app.';
+      }, 1500);
+      return;
+    }
+
+    // Web form: a text/plain body is "name=value". With the name "^XA^FX" the body becomes
+    // "^XA^FX=<rest of the label>": ^FX is a ZPL comment, so the "=" is never printed.
+    const startsFormat = code.startsWith('^XA');
+    payload.name = startsFormat ? '^XA^FX' : 'x';
+    payload.value = startsFormat ? code.slice(3) : code;
+    form.action = 'http://' + ip + '/pstprnt';
+    go.disabled = true;
+    status.textContent = 'Enviando a ' + ip + '.';
+    setTimeout(() => {
+      go.disabled = false;
+      status.textContent = 'Si la etiqueta no salió, toque Imprimir etiqueta.';
+    }, 4000);
+  });
+  host.addEventListener('input', () => host.setCustomValidity(''));
+
+  // Opened from the app with a complete link: send without waiting for a tap.
+  if (args.has('h') && args.has('z') && args.get('auto') !== '0') form.requestSubmit();
+</script>
+</body>
+</html>
